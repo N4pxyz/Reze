@@ -1,40 +1,27 @@
-# Reze
+# Reze 4.5.0
 
-Reze is a stream-only addon for Nuvio/Stremio-compatible clients.
+Cloudflare Worker stream addon for Nuvio/Stremio.
 
-## Version
+## Sources
+- AnimeTosho (existing source)
+- Nyaa.si (RSS)
+- nekoBT (Torznab)
 
-- Version: `4.4.1`
-- Worker entry: `worker.js`
-- Manifest: `/manifest.json`
-- Stream routes: `/stream/movie/{id}.json` and `/stream/series/{id}.json`
+## Files
+- `worker.js` — Worker implementation
+- `wrangler.jsonc` — Wrangler configuration
 
-## Deploy with Cloudflare Workers Builds
+## Optional nekoBT API key
+The worker reads the key from the Cloudflare Worker secret named `NEKOBT_API_KEY`. Do not paste the key into `worker.js` or commit it to GitHub. If no key is configured, the worker still tries the public endpoint; nekoBT may return no results if authentication is required.
 
-1. Push this repository to GitHub.
-2. In Cloudflare Dashboard, open **Workers & Pages**.
-3. Select the existing `reze` Worker (or create a Worker named `reze`).
-4. Open **Settings → Builds** and connect the GitHub repository.
-5. Set the production branch to `main`.
-6. Use the repository root as the build directory. No build command is required; Wrangler deploys using `wrangler.jsonc`.
-7. Save and trigger a deployment.
+In Cloudflare Dashboard: Workers & Pages → `reze` → Settings → Variables and Secrets → Add → Secret. Set the name to `NEKOBT_API_KEY`, paste your own API key as the value, and save.
 
-The Worker should expose:
-
-- `https://reze.n4pxyz.workers.dev/manifest.json`
-- `https://reze.n4pxyz.workers.dev/stream/...`
-
-## Local validation
-
-Requires Node.js and Wrangler:
-
-```sh
-node --check worker.js
-npx wrangler deploy
-```
+## Deploy
+Connect the GitHub repository to the existing Worker `reze`, with production branch `main` and deploy command `npx wrangler deploy`. The `name` in `wrangler.jsonc` must remain `reze`.
 
 ## Notes
-
-- No API keys or secrets are required by this version.
-- Search results depend on upstream metadata providers and AnimeTosho availability.
-- The in-memory cache is best-effort and may reset when a Worker isolate is recycled.
+- Nyaa uses its RSS endpoint with anime category `1_2`.
+- nekoBT uses its documented Torznab endpoint `https://nekobt.to/api/torznab` and anime category `5070`.
+- Search results are deduplicated by info hash and sorted by seeders.
+- Episode matching is conservative for later seasons to reduce wrong-episode results.
+- JavaScript syntax was checked locally; live source availability and Nuvio playback still need deployment testing.
