@@ -1,5 +1,5 @@
 
-const VERSION = "4.6.1";
+const VERSION = "4.6.2";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -21,11 +21,9 @@ const MAX_SEARCH_QUERIES = 6;
 const MAX_STREAMS = 15;
 
 const NEKOBT_BASE = "https://nekobt.to/api/v1/";
-const NEKOBT_MAPPING_URL =
-  "https://raw.githubusercontent.com/ThaUnknown/anime-lists-ts/refs/heads/main/data/nbt-mapping.json";
 
 export default {
-  async fetch(request, env = {}) {
+  async fetch(request) {
     const url = new URL(request.url);
 
     if (request.method === "OPTIONS") {
@@ -51,7 +49,6 @@ export default {
       try {
         const type = match[1];
         const rawId = decodeURIComponent(match[2]);
-
         const info = await getTitles(type, rawId);
 
         if (!info.titles.length) {
@@ -108,7 +105,6 @@ async function fetchWithTimeout(
   timeout = REQUEST_TIMEOUT
 ) {
   const controller = new AbortController();
-
   const timer = setTimeout(
     () => controller.abort("Request timeout"),
     timeout
@@ -140,8 +136,8 @@ async function cached(key, loader, ttl = CACHE_TTL) {
   });
 
   if (CACHE.size > 150) {
-    for (const [k, v] of CACHE) {
-      if (v.expires <= now) CACHE.delete(k);
+    for (const [key, item] of CACHE) {
+      if (item.expires <= now) CACHE.delete(key);
     }
 
     while (CACHE.size > 150) {
@@ -167,18 +163,16 @@ function positiveInt(value, fallback) {
 function parseStreamId(type, rawId) {
   const parts = String(rawId).split(":");
   const prefix = parts[0];
+
   let id = parts[1] || "";
   let season = 1;
   let episode = 1;
 
-  if (prefix === "tmdb") {
-    if (parts.length >= 4) {
-      season = positiveInt(parts[2], 1);
-      episode = positiveInt(parts[3], 1);
-    } else if (parts.length === 3) {
-      episode = positiveInt(parts[2], 1);
-    }
-  } else if (prefix === "kitsu" || prefix === "anilist") {
+  if (
+    prefix === "tmdb" ||
+    prefix === "kitsu" ||
+    prefix === "anilist"
+  ) {
     if (parts.length >= 4) {
       season = positiveInt(parts[2], 1);
       episode = positiveInt(parts[3], 1);
@@ -198,9 +192,7 @@ function parseStreamId(type, rawId) {
 
   if (
     !id &&
-    prefix !== "tmdb" &&
-    prefix !== "kitsu" &&
-    prefix !== "anilist"
+    !["tmdb", "kitsu", "anilist"].includes(prefix)
   ) {
     id = prefix;
   }
@@ -210,12 +202,7 @@ function parseStreamId(type, rawId) {
     episode = 1;
   }
 
-  return {
-    prefix,
-    id,
-    season,
-    episode
-  };
+  return { prefix, id, season, episode };
 }
 
 // --------------------------------------------------
@@ -232,10 +219,7 @@ async function fetchAniList(query, variables) {
           "Content-Type": "application/json",
           "Accept": "application/json"
         },
-        body: JSON.stringify({
-          query,
-          variables
-        })
+        body: JSON.stringify({ query, variables })
       }
     );
 
@@ -278,17 +262,23 @@ async function getTitles(type, rawId) {
   let year = null;
 
   const nekoIds = {
-    tvdbId: null,
     tmdbId: prefix === "tmdb" ? id : null,
-    imdbId: /^tt\d+$/i.test(prefix) ? prefix : null
+    imdbId: /^tt\d+$/i.test(prefix) ? prefix : null,
+    anilistId: prefix === "anilist" ? id : null,
+    tvdbId: null
   };
 
   if (prefix === "anilist") {
     const data = await fetchAniList(
-      "query ($id: Int) { Media(id: $id, type: ANIME) { title { romaji english } synonyms startDate { year } } }",
-      {
-        id: Number.parseInt(id, 10)
-      }
+      `query ($id: Int) {
+        Media(id: $id, type: ANIME) {
+          id
+          title { romaji english }
+          synonyms
+          startDate { year }
+        }
+      }`,
+      { id: Number.parseInt(id, 10) }
     );
 
     const media = data?.data?.Media;
@@ -372,20 +362,44 @@ async function getTitles(type, rawId) {
 
   if (firstTitle) {
     const aniData = await fetchAniList(
-      "query ($search: String) { Page(perPage: 3) { media(search: $search, type: ANIME) { title { romaji english } synonyms startDate { year } } } }",
-      {
-        search: firstTitle
-      }
+      `query ($search: String) {
+        Page(perPage: 5) {
+          media(search: $search, type: ANIME) {
+            id
+            title { romaji english }
+            synonyms
+            startDate { year }
+          }
+        }
+      }`,
+      { search: firstTitle }
     );
 
     const list = aniData?.data?.Page?.media || [];
+    const target = normalizeTitle(firstTitle);
+
+    const exactMatch = list.find(media => {
+      const names = [
+        media.title?.romaji,
+        media.title?.english,
+        ...(Array.isArray(media.synonyms) ? media.synonyms : [])
+      ];
+
+      return names.some(name =>
+        name && normalizeTitle(name) === target
+      );
+    });
 
     for (const media of list) {
       extractAniListTitles(media, titles);
     }
 
-    if (!year && list[0]?.startDate?.year) {
-      year = list[0].startDate.year;
+    if (!nekoIds.anilistId && exactMatch?.id) {
+      nekoIds.anilistId = String(exactMatch.id);
+    }
+
+    if (!year && exactMatch?.startDate?.year) {
+      year = exactMatch.startDate.year;
     }
   }
 
@@ -399,101 +413,11 @@ async function getTitles(type, rawId) {
 }
 
 // --------------------------------------------------
-// NEKOBT API V1
+// NEKOBT JSON API
 // --------------------------------------------------
 
-async function getNekoMapping() {
-  return cached(
-    "nekobt:mapping",
-    async () => {
-      try {
-        const res = await fetchWithTimeout(
-          NEKOBT_MAPPING_URL,
-          {
-            headers: {
-              "User-Agent": "Mozilla/5.0",
-              "Accept": "application/json"
-            }
-          },
-          8000
-        );
-
-        if (!res.ok) return null;
-
-        return await res.json();
-      } catch {
-        return null;
-      }
-    },
-    30 * 60 * 1000
-  );
-}
-
-async function resolveNekoId(ids) {
-  if (!ids) return null;
-
-  const map = await getNekoMapping();
-
-  if (!map) return null;
-
-  return (
-    (ids.tvdbId != null && map.tvdb?.[String(ids.tvdbId)]) ||
-    (ids.tmdbId != null && map.tmdb?.[String(ids.tmdbId)]) ||
-    (ids.imdbId != null && map.imdb?.[String(ids.imdbId)]) ||
-    null
-  );
-}
-
-async function getNekoEpisodeId(nekoId, episode) {
+async function fetchNekoJson(url, timeout = 9000) {
   try {
-    const res = await fetchWithTimeout(
-      `${NEKOBT_BASE}media/${encodeURIComponent(nekoId)}`,
-      {},
-      8000
-    );
-
-    if (!res.ok) return null;
-
-    const data = await res.json();
-
-    if (data.error) return null;
-
-    const episodes = data.data?.episodes || [];
-
-    const found = episodes.find(
-      ep => Number(ep.episode) === Number(episode)
-    );
-
-    return found?.id ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function queryNekoBT(ids, episode, type) {
-  try {
-    const nekoId = await resolveNekoId(ids);
-
-    if (!nekoId) return [];
-
-    let episodeId = null;
-
-    if (type === "series") {
-      episodeId = await getNekoEpisodeId(
-        nekoId,
-        episode
-      );
-
-      if (episodeId == null) return [];
-    }
-
-    let url =
-      `${NEKOBT_BASE}torrents/search?media_id=${encodeURIComponent(nekoId)}`;
-
-    if (episodeId != null) {
-      url += `&episode_ids=${encodeURIComponent(episodeId)}`;
-    }
-
     const res = await fetchWithTimeout(
       url,
       {
@@ -502,34 +426,178 @@ async function queryNekoBT(ids, episode, type) {
           "Accept": "application/json"
         }
       },
-      9000
+      timeout
     );
 
-    if (!res.ok) return [];
+    if (!res.ok) return null;
 
     const data = await res.json();
 
-    if (data.error) return [];
+    return data?.error ? null : data;
+  } catch {
+    return null;
+  }
+}
 
-    const results = data.data?.results || [];
+function getNekoExternalIds(ids, type) {
+  if (!ids) return [];
+
+  const output = [];
+
+  if (ids.anilistId) {
+    output.push(`anilist-${ids.anilistId}`);
+  }
+
+  if (ids.tmdbId) {
+    output.push(
+      `${type === "series" ? "tmdb_show" : "tmdb_movie"}-${ids.tmdbId}`,
+      `tmdb-${ids.tmdbId}`
+    );
+  }
+
+  if (ids.imdbId) {
+    output.push(
+      `${type === "series" ? "imdb_show" : "imdb_movie"}-${ids.imdbId}`,
+      `imdb-${ids.imdbId}`
+    );
+  }
+
+  if (ids.tvdbId) {
+    output.push(`tvdb-${ids.tvdbId}`);
+  }
+
+  return [...new Set(output)];
+}
+
+async function resolveNekoId(ids, type, titles, year) {
+  for (const externalId of getNekoExternalIds(ids, type)) {
+    const url = new URL(`${NEKOBT_BASE}media/resolve`);
+    url.searchParams.set("id", externalId);
+
+    const data = await fetchNekoJson(url.toString());
+    const mediaId = data?.data?.media_id;
+
+    if (mediaId) return String(mediaId);
+  }
+
+  // Fallback pencarian judul
+  for (const title of titles.slice(0, 3)) {
+    const url = new URL(`${NEKOBT_BASE}media/search`);
+
+    url.searchParams.set("query", title);
+    url.searchParams.set("limit", "50");
+
+    const data = await fetchNekoJson(url.toString());
+    const results = data?.data?.results || [];
+    const normalizedTarget = normalizeTitle(title);
+
+    const exactMatches = results.filter(item => {
+      const names = [
+        item.title,
+        ...(Array.isArray(item.alternate_titles)
+          ? item.alternate_titles
+          : [])
+      ];
+
+      return names.some(name =>
+        name && normalizeTitle(name) === normalizedTarget
+      );
+    });
+
+    const match = exactMatches.find(item => {
+      if (year && item.year) {
+        return Math.abs(
+          Number(item.year) - Number(year)
+        ) <= 1;
+      }
+
+      return true;
+    });
+
+    if (match?.id) return String(match.id);
+  }
+
+  return null;
+}
+
+async function getNekoEpisodeId(mediaId, season, episode) {
+  const data = await fetchNekoJson(
+    `${NEKOBT_BASE}media/${encodeURIComponent(mediaId)}`
+  );
+
+  const episodes = data?.data?.episodes || [];
+
+  const found = episodes.find(ep =>
+    Number(ep.season) === Number(season) &&
+    Number(ep.episode) === Number(episode)
+  );
+
+  return found?.id ?? null;
+}
+
+async function queryNekoBT(
+  ids,
+  season,
+  episode,
+  type,
+  titles,
+  year
+) {
+  try {
+    const mediaId = await resolveNekoId(
+      ids,
+      type,
+      titles,
+      year
+    );
+
+    if (!mediaId) return [];
+
+    const url = new URL(`${NEKOBT_BASE}torrents/search`);
+
+    url.searchParams.set("media_id", mediaId);
+    url.searchParams.set("limit", "100");
+    url.searchParams.set("sort_by", "seeders");
+
+    if (type === "series") {
+      const episodeId = await getNekoEpisodeId(
+        mediaId,
+        season,
+        episode
+      );
+
+      if (episodeId == null) return [];
+
+      url.searchParams.set("episode_ids", String(episodeId));
+    }
+
+    const data = await fetchNekoJson(url.toString());
+    const results = data?.data?.results || [];
 
     return results.map(item => {
       const hash = String(
-        item.infohash || ""
+        item.infohash || extractInfoHash(item.magnet) || ""
       ).toLowerCase();
+
+      const timestamp = Number(
+        item.uploaded_at ||
+        item.rss_time ||
+        item.nyaa_upload_time
+      );
 
       return {
         source: "nekoBT",
         indexer: "nekoBT",
-        title: item.title || "",
+        title: item.title || item.auto_title || "",
         info_hash: hash,
         magnet: item.magnet || "",
         seeders: Number(item.seeders || 0),
         leechers: Number(item.leechers || 0),
         total_size: Number(item.filesize || 0) || null,
-        timestamp: item.uploaded_at
-          ? Date.parse(item.uploaded_at) || null
-          : null
+        timestamp:
+          Number.isFinite(timestamp) && timestamp > 0
+            ? timestamp
+            : null
       };
     }).filter(item =>
       /^[a-f0-9]{40}$/.test(item.info_hash)
@@ -565,12 +633,8 @@ function detectSubtitles(item) {
   const multi = /multi[\s._-]*sub/i.test(raw);
 
   const meta = [
-    typeof item.subtitles === "string"
-      ? item.subtitles
-      : "",
-    Array.isArray(item.subtitles)
-      ? item.subtitles.join(" ")
-      : "",
+    typeof item.subtitles === "string" ? item.subtitles : "",
+    Array.isArray(item.subtitles) ? item.subtitles.join(" ") : "",
     Array.isArray(item.attachments)
       ? JSON.stringify(item.attachments)
       : ""
@@ -644,9 +708,7 @@ function extractEncode(raw) {
 
   if (!match) return "";
 
-  const value = match[1]
-    .toLowerCase()
-    .replace(".", "");
+  const value = match[1].toLowerCase().replace(".", "");
 
   return value === "h265"
     ? "HEVC"
@@ -755,11 +817,7 @@ async function formatStreamCard(
 
   const indexer = item.indexer || item.source || "NyaaSi";
 
-  const languages = detectAudioLanguages(
-    raw,
-    indoDub
-  );
-
+  const languages = detectAudioLanguages(raw, indoDub);
   const subtitles = detectSubtitleLanguages(item);
   const quality = extractQuality(raw);
   const encode = extractEncode(raw);
@@ -773,16 +831,9 @@ async function formatStreamCard(
       ]
     : [];
 
-  const streamDate =
-    item.timestamp ||
-    item.date ||
-    item.created_at ||
-    null;
-
   return {
     name: resolution,
     title: raw,
-
     infoHash: item.info_hash,
 
     behaviorHints: {
@@ -799,7 +850,7 @@ async function formatStreamCard(
     resolution,
     library: false,
     preloading: false,
-    date: streamDate,
+    date: item.timestamp || null,
     seasonEpisode,
     year: year || null,
     quality,
@@ -837,7 +888,10 @@ function decodeXml(str) {
 }
 
 function extractXmlTag(block, tagName) {
-  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escaped = tagName.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&"
+  );
 
   const re = new RegExp(
     `<(?:[\\w.-]+:)?${escaped}\\b[^>]*>([\\s\\S]*?)<\\/(?:[\\w.-]+:)?${escaped}\\s*>`,
@@ -923,7 +977,6 @@ function parseRssItems(xml, source) {
       extractInfoHash(magnet) ||
       extractInfoHash(guid);
 
-    // Nyaa.si uses namespaced RSS fields.
     const seedersRaw =
       extractXmlTag(block, "seeders") ||
       extractTorznabAttribute(block, "seeders");
@@ -1154,7 +1207,7 @@ function titleLooksRelevant(releaseTitle, titles) {
 }
 
 // --------------------------------------------------
-// MERGE NEKOBT + NYAA.SI
+// MERGE SOURCES
 // --------------------------------------------------
 
 async function searchAllSources(
@@ -1182,8 +1235,11 @@ async function searchAllSources(
 
     queryNekoBT(
       nekoIds,
+      season,
       episode,
-      type
+      type,
+      titles,
+      year
     )
   ]);
 
@@ -1232,10 +1288,7 @@ async function searchAllSources(
       (Number(a.seeders) || 0)
   );
 
-  const selected = filtered.slice(
-    0,
-    MAX_STREAMS
-  );
+  const selected = filtered.slice(0, MAX_STREAMS);
 
   return Promise.all(
     selected.map(item =>
