@@ -298,30 +298,110 @@ function titleLooksRelevant(releaseTitle, titles) {
   });
 }
 
-async function formatStreamCard(item) {
+function extractResolution(raw) {
+  if (/4320p|8k/i.test(raw)) return "8K";
+  if (/2160p|4k|uhd/i.test(raw)) return "4K";
+  if (/1440p|2k|qhd/i.test(raw)) return "2K";
+  if (/1080p/i.test(raw)) return "1080p";
+  if (/720p/i.test(raw)) return "720p";
+  if (/480p/i.test(raw)) return "480p";
+  if (/360p/i.test(raw)) return "360p";
+  return "Direct";
+}
+
+function extractQuality(raw) {
+  const patterns = [
+    [/\b(blu[\s._-]?ray|bdrip|brrip)\b/i, "BluRay"],
+    [/\b(web[\s._-]?dl)\b/i, "WEB-DL"],
+    [/\b(web[\s._-]?rip)\b/i, "WEBRip"],
+    [/\b(hdtv)\b/i, "HDTV"],
+    [/\b(dvdrip|dvd)\b/i, "DVDRip"]
+  ];
+  for (const [re, value] of patterns) if (re.test(raw)) return value;
+  return "Torrent";
+}
+
+function extractEncode(raw) {
+  const match = raw.match(/\b(x26[45]|h\.?26[45]|av1|hevc|xvid)\b/i);
+  if (!match) return "";
+  const value = match[1].toLowerCase().replace(".", "");
+  return value === "h265" ? "HEVC" : value === "h264" ? "AVC" : value.toUpperCase();
+}
+
+function extractReleaseGroup(raw) {
+  const match = raw.match(/-([A-Za-z0-9][A-Za-z0-9._-]{1,30})(?:\s*\[[^\]]+\])?$/);
+  return match ? match[1] : "";
+}
+
+function extractVisualTags(raw) {
+  const tags = [];
+  if (/\b(10bit|10-bit)\b/i.test(raw)) tags.push("10-bit");
+  if (/\b(hdr10\+|hdr10|hdr)\b/i.test(raw)) tags.push(/hdr10\+/i.test(raw) ? "HDR10+" : /hdr10/i.test(raw) ? "HDR10" : "HDR");
+  if (/\b(dolby[ ._-]?vision|dv)\b/i.test(raw)) tags.push("Dolby Vision");
+  if (/\b(remux)\b/i.test(raw)) tags.push("Remux");
+  return [...new Set(tags)];
+}
+
+function detectAudioLanguages(raw, indoDub) {
+  const languages = [];
+  if (/\b(jpn|jap|japanese)\b/i.test(raw)) languages.push("Japanese");
+  if (/\b(multi[ ._-]?audio|multi[ ._-]?dub)\b/i.test(raw)) languages.push("Multi");
+  if (/\b(dual[ ._-]?audio)\b/i.test(raw)) languages.push("Dual");
+  if (indoDub) languages.push("Indonesian");
+  return [...new Set(languages)];
+}
+
+function detectSubtitleLanguages(item) {
+  const raw = item.title || "";
+  const detected = detectSubtitles(item);
+  const result = [];
+  if (/\b(ind|indo|indonesian)\b/i.test(raw) || /Indonesian/i.test(detected)) result.push("Indonesian");
+  if (/multi[\s._-]*sub/i.test(raw) || /Multi-Subs/i.test(detected)) result.push("Multi");
+  return [...new Set(result)];
+}
+
+async function formatStreamCard(item, type, season, episode, year) {
   const raw = item.title || "Unknown Release";
   const indoDub = await hasIndonesianAudio(item);
-  let resolution = "Unknown";
-  if (/4320p|8k/i.test(raw)) resolution = "8K";
-  else if (/2160p|4k|uhd/i.test(raw)) resolution = "4K";
-  else if (/1440p|2k|qhd/i.test(raw)) resolution = "2K";
-  else if (/1080p/i.test(raw)) resolution = "1080p";
-  else if (/720p/i.test(raw)) resolution = "720p";
-  else if (/480p/i.test(raw)) resolution = "480p";
-
+  const resolution = extractResolution(raw);
   const seeders = Number.isFinite(Number(item.seeders)) ? Number(item.seeders) : 0;
-  const indexer = item.nyaa_id ? "NyaaSi" : "NekoBT / AnimeTosho";
-  const lines = [raw, `👤 ${seeders} 💾 ${formatSize(item.total_size)} ⚙️ ${indexer}`];
-  if (indoDub) lines.push("Audio: Indonesian (detected)");
-  const subtitleLine = detectSubtitles(item);
-  if (subtitleLine) lines.push(subtitleLine);
+  const indexer = item.nyaa_id ? "NyaaSi" : "AnimeTosho";
+  const languages = detectAudioLanguages(raw, indoDub);
+  const subtitles = detectSubtitleLanguages(item);
+  const quality = extractQuality(raw);
+  const encode = extractEncode(raw);
+  const visualTags = extractVisualTags(raw);
+  const releaseGroup = extractReleaseGroup(raw);
+  const seasonEpisode = type === "series"
+    ? [`S${String(season).padStart(2, "0")}`, `E${String(episode).padStart(2, "0")}`]
+    : [];
+  const streamDate = item.timestamp || item.date || item.created_at || null;
 
   return {
-    name: `${manifest.name}\n${resolution}`,
-    title: lines.join("\n"),
+    // Standard Stremio fields
+    name: resolution,
+    title: raw,
     infoHash: item.info_hash,
-    behaviorHints: { filename: indoDub ? `${raw} [Indo-Dub]` : raw },
-    sources: ["tracker:http://tracker.wf", `dht:${item.info_hash}`]
+    behaviorHints: { filename: raw },
+    sources: ["tracker:http://tracker.wf", `dht:${item.info_hash}`],
+
+    // Extra fields consumed by the requested Nuvio stream formatter
+    resolution,
+    library: false,
+    preloading: false,
+    date: streamDate,
+    seasonEpisode,
+    year: year || null,
+    quality,
+    visualTags,
+    encode,
+    seeders,
+    indexer,
+    releaseGroup,
+    languages,
+    subtitles,
+    size: Number(item.total_size) || null,
+    sizeText: formatSize(item.total_size)
   };
 }
 
@@ -377,5 +457,5 @@ async function searchAnimeTosho(titles, season, episode, type, year) {
 
   filtered.sort((a, b) => (Number(b.seeders) || 0) - (Number(a.seeders) || 0));
   const selected = filtered.slice(0, MAX_STREAMS);
-  return Promise.all(selected.map(formatStreamCard));
+  return Promise.all(selected.map(item => formatStreamCard(item, type, season, episode, year)));
 }
