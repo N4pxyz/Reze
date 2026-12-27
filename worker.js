@@ -1,4 +1,4 @@
-const VERSION = "4.4.1";
+const VERSION = "4.5.0";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -16,11 +16,11 @@ const CACHE = new Map();
 const CACHE_TTL = 5 * 60 * 1000;
 const REQUEST_TIMEOUT = 9000;
 const MAX_SEARCH_TITLES = 5;
-const MAX_SEARCH_QUERIES = 10;
+const MAX_SEARCH_QUERIES = 6;
 const MAX_STREAMS = 15;
 
 export default {
-  async fetch(request) {
+  async fetch(request, env = {}) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
     if (request.method !== "GET") return jsonResponse({ error: "Method not allowed" }, 405);
@@ -33,7 +33,7 @@ export default {
         const rawId = decodeURIComponent(match[2]);
         const info = await getTitles(type, rawId);
         if (!info.titles.length) return jsonResponse({ streams: [] });
-        const streams = await searchAnimeTosho(info.titles, info.season, info.episode, type, info.year);
+        const streams = await searchAllSources(info.titles, info.season, info.episode, type, info.year, env);
         return jsonResponse({ streams });
       } catch (error) {
         return jsonResponse({ streams: [], error: error?.message || "Unexpected error" }, 200);
@@ -266,18 +266,32 @@ function isStrictSeasonAndEpisode(rawTitle, targetSeason, targetEpisode) {
   const title = String(rawTitle || "");
   const season = Number(targetSeason);
   const episode = Number(targetEpisode);
-  const seasonMatch = title.match(/\bS(\d{1,2})E\d{1,3}\b/i) || title.match(/\b(?:Season|S)\s*0*(\d{1,2})\b/i);
-  if (seasonMatch && Number.parseInt(seasonMatch[1], 10) !== season) return false;
-  if (!seasonMatch && season > 1 && !new RegExp(`\\b${season}x0*${episode}\\b`, "i").test(title)) return false;
+  if (!Number.isInteger(season) || !Number.isInteger(episode) || season < 1 || episode < 1) return false;
 
-  const ep = String(episode).padStart(2, "0");
-  const patterns = [
-    new RegExp(`\\bS0*${season}E0*${episode}(?!\\d)`, "i"),
-    new RegExp(`\\b0*${season}x0*${episode}(?!\\d)`, "i"),
-    new RegExp(`\\b(?:E|EP|Episode)\\s*0*${episode}(?!\\d)`, "i"),
-    new RegExp(`(?:^|[\\s._-])0*${episode}(?:v\\d+)?(?=[\\s._\\-[\\]()\]]|$)`, "i")
-  ];
-  return patterns.some(re => re.test(title));
+  const explicitSE = title.match(/\bS\s*0*(\d{1,2})\s*E\s*0*(\d{1,3})\b/i);
+  if (explicitSE) {
+    return Number(explicitSE[1]) === season && Number(explicitSE[2]) === episode;
+  }
+
+  const explicitSeason = title.match(/\b(?:Season\s*0*(\d{1,2})|S\s*0*(\d{1,2})|0*(\d{1,2})\s*(?:st|nd|rd|th)\s*Season)\b/i);
+  const seasonNumber = explicitSeason
+    ? Number(explicitSeason[1] || explicitSeason[2] || explicitSeason[3])
+    : null;
+  const seasonXEpisode = title.match(/\b0*(\d{1,2})\s*x\s*0*(\d{1,3})\b/i);
+  if (seasonXEpisode) {
+    return Number(seasonXEpisode[1]) === season && Number(seasonXEpisode[2]) === episode;
+  }
+  if (seasonNumber !== null && seasonNumber !== season) return false;
+  // For later seasons, do not accept an unqualified episode number: it can belong to S1.
+  if (season > 1 && seasonNumber === null) return false;
+
+  const ep = String(episode);
+  const explicitEpisode = new RegExp(`\\b(?:E|EP|Episode)\\s*0*${ep}(?!\\d)`, "i");
+  if (explicitEpisode.test(title)) return true;
+
+  // Anime releases commonly use a standalone [01], - 01, or .01 token.
+  const bareEpisode = new RegExp(`(?:^|[\\s._-]|\\[|\\()0*${ep}(?:v\\d+)?(?=$|[\\s._-]|\\]|\\))`, "i");
+  return bareEpisode.test(title);
 }
 
 function normalizeTitle(value) {
@@ -362,10 +376,10 @@ function detectSubtitleLanguages(item) {
 
 async function formatStreamCard(item, type, season, episode, year) {
   const raw = item.title || "Unknown Release";
-  const indoDub = await hasIndonesianAudio(item);
+  const indoDub = item.source === "AnimeTosho" ? await hasIndonesianAudio(item) : /\b(indonesian[ ._-]*dub|indo[ ._-]*dub)\b/i.test(raw);
   const resolution = extractResolution(raw);
   const seeders = Number.isFinite(Number(item.seeders)) ? Number(item.seeders) : 0;
-  const indexer = item.nyaa_id ? "NyaaSi" : "AnimeTosho";
+  const indexer = item.indexer || (item.nyaa_id ? "NyaaSi" : "AnimeTosho");
   const languages = detectAudioLanguages(raw, indoDub);
   const subtitles = detectSubtitleLanguages(item);
   const quality = extractQuality(raw);
@@ -383,7 +397,7 @@ async function formatStreamCard(item, type, season, episode, year) {
     title: raw,
     infoHash: item.info_hash,
     behaviorHints: { filename: raw },
-    sources: ["tracker:http://tracker.wf", `dht:${item.info_hash}`],
+    sources: item.info_hash ? ["tracker:http://tracker.wf", `dht:${item.info_hash}`] : [],
 
     // Extra fields consumed by the requested Nuvio stream formatter
     resolution,
@@ -413,14 +427,117 @@ async function queryTosho(query) {
       }, 7000);
       if (!res.ok) return [];
       const data = await res.json();
-      return Array.isArray(data) ? data : [];
+      return Array.isArray(data) ? data.map(item => ({
+        ...item,
+        source: "AnimeTosho",
+        indexer: item.nyaa_id ? "NyaaSi" : "AnimeTosho",
+        info_hash: item.info_hash,
+        total_size: item.total_size
+      })) : [];
     } catch {
       return [];
     }
   }, 2 * 60 * 1000);
 }
 
-async function searchAnimeTosho(titles, season, episode, type, year) {
+function extractXmlTag(block, tagName) {
+  const re = new RegExp(`<(?:[\\w.-]+:)?${tagName}\\b[^>]*>([\\s\\S]*?)<\\/(?:[\\w.-]+:)?${tagName}\\s*>`, "i");
+  const match = String(block || "").match(re);
+  if (!match) return "";
+  return decodeXml(match[1].replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, "$1").trim());
+}
+
+function extractXmlAttribute(block, tagName, attributeName) {
+  const tag = new RegExp(`<${tagName}\\b([^>]*)>`, "i").exec(String(block || ""));
+  if (!tag) return "";
+  const attr = new RegExp(`\\b${attributeName}\\s*=\\s*(["'])(.*?)\\1`, "i").exec(tag[1]);
+  return attr ? decodeXml(attr[2].trim()) : "";
+}
+
+function extractTorznabAttribute(block, attributeName) {
+  const re = /<(?:torznab:)?attr\b([^>]*)\/?\s*>/gi;
+  let match;
+  while ((match = re.exec(String(block || "")))) {
+    const attrs = match[1];
+    const name = /\bname\s*=\s*(["'])(.*?)\1/i.exec(attrs)?.[2];
+    if (String(name || "").toLowerCase() !== attributeName.toLowerCase()) continue;
+    const value = /\bvalue\s*=\s*(["'])(.*?)\1/i.exec(attrs)?.[2];
+    if (value !== undefined) return decodeXml(value.trim());
+  }
+  return "";
+}
+
+function extractInfoHash(value) {
+  const text = String(value || "");
+  const hex = text.match(/(?:btih:)?([a-f0-9]{40})/i);
+  return hex ? hex[1].toLowerCase() : "";
+}
+
+function parseRssItems(xml, source) {
+  const blocks = String(xml || "").match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  const results = [];
+  for (const block of blocks) {
+    const title = extractXmlTag(block, "title");
+    const link = extractXmlTag(block, "link");
+    const guid = extractXmlTag(block, "guid");
+    const magnetAttr = extractTorznabAttribute(block, "magneturl");
+    const magnet = magnetAttr || (link.startsWith("magnet:") ? link : "") || (guid.startsWith("magnet:") ? guid : "");
+    const hashFromXml = extractXmlTag(block, "infoHash") || extractXmlTag(block, "info_hash") || extractTorznabAttribute(block, "infohash");
+    const info_hash = extractInfoHash(hashFromXml) || extractInfoHash(magnet);
+    const seedersRaw = extractXmlTag(block, "seeders") || extractXmlTag(block, "nyaa:seeders") || extractTorznabAttribute(block, "seeders");
+    const sizeRaw = extractXmlTag(block, "size") || extractXmlTag(block, "nyaa:size") || extractTorznabAttribute(block, "size");
+    const pubDate = extractXmlTag(block, "pubDate");
+    const size = Number(sizeRaw);
+    const seeders = Number.parseInt(seedersRaw || "0", 10) || 0;
+    if (!title || !info_hash) continue;
+    results.push({
+      source,
+      indexer: source,
+      title,
+      info_hash,
+      seeders,
+      total_size: Number.isFinite(size) && size > 0 ? size : null,
+      timestamp: pubDate ? Date.parse(pubDate) || null : null
+    });
+  }
+  return results;
+}
+
+async function queryNyaa(query) {
+  return cached(`nyaa-search:${query.toLowerCase()}`, async () => {
+    try {
+      const url = `https://nyaa.si/?page=rss&q=${encodeURIComponent(query)}&c=1_2&f=0`;
+      const res = await fetchWithTimeout(url, {
+        headers: { "User-Agent": "Mozilla/5.0", "Accept": "application/rss+xml, application/xml, text/xml" }
+      }, 7000);
+      if (!res.ok) return [];
+      return parseRssItems(await res.text(), "NyaaSi");
+    } catch {
+      return [];
+    }
+  }, 2 * 60 * 1000);
+}
+
+async function queryNekoBT(query, apiKey) {
+  return cached(`nekobt-search:${query.toLowerCase()}:${apiKey ? "keyed" : "public"}`, async () => {
+    try {
+      const url = new URL("https://nekobt.to/api/torznab");
+      url.searchParams.set("t", "search");
+      url.searchParams.set("q", query);
+      url.searchParams.set("cat", "5070");
+      if (apiKey) url.searchParams.set("apikey", apiKey);
+      const res = await fetchWithTimeout(url.toString(), {
+        headers: { "User-Agent": "Mozilla/5.0", "Accept": "application/rss+xml, application/xml, text/xml" }
+      }, 7000);
+      if (!res.ok) return [];
+      return parseRssItems(await res.text(), "nekoBT");
+    } catch {
+      return [];
+    }
+  }, 2 * 60 * 1000);
+}
+
+function buildSearchQueries(titles, season, episode, type, year) {
   const queries = new Set();
   for (const title of titles.slice(0, MAX_SEARCH_TITLES)) {
     if (type === "movie") {
@@ -434,28 +551,45 @@ async function searchAnimeTosho(titles, season, episode, type, year) {
     }
     if (queries.size >= MAX_SEARCH_QUERIES) break;
   }
+  return [...queries].slice(0, MAX_SEARCH_QUERIES);
+}
 
-  const queryList = [...queries].slice(0, MAX_SEARCH_QUERIES);
-  const resultLists = await Promise.all(queryList.map(queryTosho));
+async function searchAllSources(titles, season, episode, type, year, env = {}) {
+  const queries = buildSearchQueries(titles, season, episode, type, year);
+  if (!queries.length) return [];
+
+  const apiKey = typeof env.NEKOBT_API_KEY === "string" ? env.NEKOBT_API_KEY.trim() : "";
+  const batches = await Promise.all(queries.map(async query => {
+    const [tosho, nyaa, nekobt] = await Promise.all([
+      queryTosho(query),
+      queryNyaa(query),
+      queryNekoBT(query, apiKey)
+    ]);
+    return [...tosho, ...nyaa, ...nekobt];
+  }));
+
   const unique = new Map();
-  for (const list of resultLists) {
-    for (const item of list) {
-      if (item?.info_hash && !unique.has(item.info_hash)) unique.set(item.info_hash, item);
-    }
+  for (const item of batches.flat()) {
+    const hash = String(item?.info_hash || "").toLowerCase();
+    if (!/^[a-f0-9]{40}$/.test(hash) || unique.has(hash)) continue;
+    if (!item.title || !titleLooksRelevant(item.title, titles)) continue;
+    if (type === "series" && !isStrictSeasonAndEpisode(item.title, season, episode)) continue;
+    unique.set(hash, { ...item, info_hash: hash });
   }
 
-  let filtered = [...unique.values()].filter(item => item.title);
-  if (type === "series") {
-    filtered = filtered.filter(item => isStrictSeasonAndEpisode(item.title, season, episode));
-  } else {
-    filtered = filtered.filter(item => titleLooksRelevant(item.title, titles));
-    if (year) {
-      const withYear = filtered.filter(item => String(item.title).includes(String(year)));
-      if (withYear.length) filtered = withYear;
-    }
-  }
-
+  const filtered = [...unique.values()];
   filtered.sort((a, b) => (Number(b.seeders) || 0) - (Number(a.seeders) || 0));
   const selected = filtered.slice(0, MAX_STREAMS);
   return Promise.all(selected.map(item => formatStreamCard(item, type, season, episode, year)));
+}
+
+function decodeXml(str) {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&#039;/g, "'");
 }
