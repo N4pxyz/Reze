@@ -1,11 +1,11 @@
 
-const VERSION = "4.6.0";
+const VERSION = "4.6.1";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
   version: VERSION,
   name: "Reze",
-  description: "Reze - AnimeTosho, Nyaa.si & nekoBT",
+  description: "Reze - NekoBT & Nyaa.si",
   logo: "https://raw.githubusercontent.com/N4pxyz/Gambar/main/Reze.gif",
   resources: ["stream"],
   types: ["movie", "series"],
@@ -102,8 +102,13 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-async function fetchWithTimeout(url, options = {}, timeout = REQUEST_TIMEOUT) {
+async function fetchWithTimeout(
+  url,
+  options = {},
+  timeout = REQUEST_TIMEOUT
+) {
   const controller = new AbortController();
+
   const timer = setTimeout(
     () => controller.abort("Request timeout"),
     timeout
@@ -154,6 +159,10 @@ function positiveInt(value, fallback) {
     ? n
     : fallback;
 }
+
+// --------------------------------------------------
+// STREAM ID PARSER
+// --------------------------------------------------
 
 function parseStreamId(type, rawId) {
   const parts = String(rawId).split(":");
@@ -208,6 +217,10 @@ function parseStreamId(type, rawId) {
     episode
   };
 }
+
+// --------------------------------------------------
+// METADATA
+// --------------------------------------------------
 
 async function fetchAniList(query, variables) {
   try {
@@ -264,7 +277,6 @@ async function getTitles(type, rawId) {
   const titles = new Set();
   let year = null;
 
-  // Identifiers used by nekoBT mapping.
   const nekoIds = {
     tvdbId: null,
     tmdbId: prefix === "tmdb" ? id : null,
@@ -472,7 +484,6 @@ async function queryNekoBT(ids, episode, type) {
         episode
       );
 
-      // Avoid returning the entire series when episode lookup fails.
       if (episodeId == null) return [];
     }
 
@@ -596,50 +607,6 @@ function detectSubtitles(item) {
   return langs.length
     ? `Subtitles: ${langs.join(", ")}`
     : "";
-}
-
-async function hasIndonesianAudio(item) {
-  const raw = item.title || "";
-
-  if (
-    !/(multi[\s._-]*audio|dual[\s._-]*audio|toonshub|varyg|netflix|\bnf\b|bstation|dub)/i.test(raw)
-  ) {
-    return false;
-  }
-
-  if (/\b(indo[\s._-]*dub|indonesian[\s._-]*dub)\b/i.test(raw)) {
-    return true;
-  }
-
-  if (!item.id) return false;
-
-  try {
-    const detail = await cached(
-      `tosho-detail:${item.id}`,
-      async () => {
-        const res = await fetchWithTimeout(
-          `https://feed.animetosho.net/json?show=torrent&id=${encodeURIComponent(item.id)}`,
-          {
-            headers: {
-              "User-Agent": "Mozilla/5.0"
-            }
-          },
-          6000
-        );
-
-        if (!res.ok) return null;
-
-        return await res.json();
-      },
-      10 * 60 * 1000
-    );
-
-    return /audio[^\]]{0,100}\b(indonesian|ind)\b/i.test(
-      JSON.stringify(detail || {})
-    );
-  } catch {
-    return false;
-  }
 }
 
 function extractResolution(raw) {
@@ -778,9 +745,7 @@ async function formatStreamCard(
   const raw = item.title || "Unknown Release";
 
   const indoDub =
-    item.source === "AnimeTosho"
-      ? await hasIndonesianAudio(item)
-      : /\b(indonesian[ ._-]*dub|indo[ ._-]*dub)\b/i.test(raw);
+    /\b(indonesian[ ._-]*dub|indo[ ._-]*dub)\b/i.test(raw);
 
   const resolution = extractResolution(raw);
 
@@ -788,7 +753,7 @@ async function formatStreamCard(
     ? Number(item.seeders)
     : 0;
 
-  const indexer = item.indexer || item.source || "AnimeTosho";
+  const indexer = item.indexer || item.source || "NyaaSi";
 
   const languages = detectAudioLanguages(
     raw,
@@ -851,48 +816,7 @@ async function formatStreamCard(
 }
 
 // --------------------------------------------------
-// ANIMETOSHO
-// --------------------------------------------------
-
-async function queryTosho(query) {
-  return cached(
-    `tosho-search:${query.toLowerCase()}`,
-    async () => {
-      try {
-        const res = await fetchWithTimeout(
-          `https://feed.animetosho.net/json?q=${encodeURIComponent(query)}`,
-          {
-            headers: {
-              "User-Agent": "Mozilla/5.0",
-              "Accept": "application/json"
-            }
-          },
-          7000
-        );
-
-        if (!res.ok) return [];
-
-        const data = await res.json();
-
-        return Array.isArray(data)
-          ? data.map(item => ({
-              ...item,
-              source: "AnimeTosho",
-              indexer: item.nyaa_id ? "NyaaSi" : "AnimeTosho",
-              info_hash: item.info_hash,
-              total_size: item.total_size
-            }))
-          : [];
-      } catch {
-        return [];
-      }
-    },
-    2 * 60 * 1000
-  );
-}
-
-// --------------------------------------------------
-// RSS PARSER
+// RSS XML PARSER
 // --------------------------------------------------
 
 function decodeXml(str) {
@@ -929,24 +853,6 @@ function extractXmlTag(block, tagName) {
       .replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, "$1")
       .trim()
   );
-}
-
-function extractXmlAttribute(block, tagName, attributeName) {
-  const tag = new RegExp(
-    `<${tagName}\\b([^>]*)>`,
-    "i"
-  ).exec(String(block || ""));
-
-  if (!tag) return "";
-
-  const attr = new RegExp(
-    `\\b${attributeName}\\s*=\\s*(["'])(.*?)\\1`,
-    "i"
-  ).exec(tag[1]);
-
-  return attr
-    ? decodeXml(attr[2].trim())
-    : "";
 }
 
 function extractTorznabAttribute(block, attributeName) {
@@ -1017,6 +923,7 @@ function parseRssItems(xml, source) {
       extractInfoHash(magnet) ||
       extractInfoHash(guid);
 
+    // Nyaa.si uses namespaced RSS fields.
     const seedersRaw =
       extractXmlTag(block, "seeders") ||
       extractTorznabAttribute(block, "seeders");
@@ -1247,7 +1154,7 @@ function titleLooksRelevant(releaseTitle, titles) {
 }
 
 // --------------------------------------------------
-// MERGE ALL SOURCES
+// MERGE NEKOBT + NYAA.SI
 // --------------------------------------------------
 
 async function searchAllSources(
@@ -1270,17 +1177,7 @@ async function searchAllSources(
 
   const [searchBatches, nekoResults] = await Promise.all([
     Promise.all(
-      queries.map(async query => {
-        const [tosho, nyaa] = await Promise.all([
-          queryTosho(query),
-          queryNyaa(query)
-        ]);
-
-        return [
-          ...tosho,
-          ...nyaa
-        ];
-      })
+      queries.map(query => queryNyaa(query))
     ),
 
     queryNekoBT(
