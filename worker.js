@@ -1,4 +1,4 @@
-const VERSION = "4.6.1";
+const VERSION = "4.6.2";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -18,23 +18,6 @@ const REQUEST_TIMEOUT = 9000;
 const MAX_SEARCH_TITLES = 10;
 const MAX_SEARCH_QUERIES = 18;
 const MAX_STREAMS = 15;
-
-// Reze filtering profile adapted from the user's AIOStreams (Rin) config.
-const FILTER = {
-  excludedResolutions: new Set(["4K", "2K"]),
-  preferredResolutions: ["1080p", "720p", "480p", "360p", "Direct"],
-  allowedQualities: new Set(["BluRay REMUX", "BluRay", "WEB-DL", "WEBRip", "Unknown", "Torrent"]),
-  preferredQualities: ["WEB-DL", "WEBRip", "BluRay REMUX", "BluRay", "Unknown", "Torrent"],
-  excludedVisualTags: ["10bit", "DV", "HDR", "HDR10", "HDR10+"],
-  preferredEncodes: ["AVC", "HEVC", "Unknown"],
-  preferredReleaseGroups: ["ToonsHub", "VARYG", "AnoZu", "Erai-raws", "Doomdos"],
-  excludedReleaseGroups: [
-    "Tsundere-Raws", "SubsPlease", "MeGusta", "sugoi", "Dynamis One",
-    "桜都字幕组", "LuckFansubs", "Double-Raws", "AsukaRaws", "FrixySubs",
-    "SubsPlus+", "kotopi", "GapMoe", "三明治摆烂组", "ANi", "ASW",
-    "Darkmahou", "TV版&无修版", "LoliHouse", "綠茶字幕組", "DKB", "judas"
-  ]
-};
 
 export default {
   async fetch(request, env = {}) {
@@ -365,7 +348,6 @@ function extractResolution(raw) {
 }
 
 function extractQuality(raw) {
-  if (/\b(remux)\b/i.test(raw) && /blu[\s._-]?ray|bdmv/i.test(raw)) return "BluRay REMUX";
   const patterns = [
     [/\b(blu[\s._-]?ray|bdrip|brrip)\b/i, "BluRay"],
     [/\b(web[\s._-]?dl)\b/i, "WEB-DL"],
@@ -385,8 +367,11 @@ function extractEncode(raw) {
 }
 
 function extractReleaseGroup(raw) {
-  const match = raw.match(/-([A-Za-z0-9][A-Za-z0-9._-]{1,30})(?:\s*\[[^\]]+\])?$/);
-  return match ? match[1] : "";
+  // Prefer explicit leading tags such as [ToonsHub], then trailing -Group tags.
+  const leading = String(raw || "").match(/^\s*\[([^\]]{2,40})\]/);
+  if (leading) return leading[1].trim();
+  const trailing = String(raw || "").match(/-([A-Za-z0-9][A-Za-z0-9._-]{1,30})(?:\s*\[[^\]]+\])?$/);
+  return trailing ? trailing[1] : "";
 }
 
 function extractVisualTags(raw) {
@@ -416,50 +401,51 @@ function detectSubtitleLanguages(item) {
   return [...new Set(result)];
 }
 
-async function formatStreamCard(item, type, season, episode, year) {
+async function formatStreamCard(item, type, season, episode, year, displayTitle = "") {
   const raw = item.title || "Unknown Release";
-  const indoDub = item.source === "AnimeTosho" ? await hasIndonesianAudio(item) : /\b(indonesian[ ._-]*dub|indo[ ._-]*dub)\b/i.test(raw);
+  const indoDub = item.source === "AnimeTosho"
+    ? await hasIndonesianAudio(item)
+    : /\b(indonesian[ ._-]*dub|indo[ ._-]*dub)\b/i.test(raw);
+
+  // Map Reze's source data to the exact fields used by the AIOStreams formatter.
   const resolution = extractResolution(raw);
-  const seeders = Number.isFinite(Number(item.seeders)) ? Number(item.seeders) : 0;
-  const indexer = item.indexer || (item.nyaa_id ? "NyaaSi" : "AnimeTosho");
+  const quality = extractQuality(raw);
+  const visualTags = extractVisualTags(raw);
+  const encode = extractEncode(raw);
+  const seedersValue = Number(item.seeders);
+  const seeders = Number.isFinite(seedersValue) && seedersValue >= 0 ? seedersValue : null;
+  const indexer = item.indexer || (item.nyaa_id ? "NyaaSi" : item.source || "AnimeTosho");
+  const releaseGroup = extractReleaseGroup(raw);
   const languages = detectAudioLanguages(raw, indoDub);
   const subtitles = detectSubtitleLanguages(item);
-  const quality = extractQuality(raw);
-  const encode = extractEncode(raw);
-  const visualTags = extractVisualTags(raw);
-  const releaseGroup = extractReleaseGroup(raw);
+
   const seasonEpisode = type === "series"
     ? [`S${String(season).padStart(2, "0")}`, `E${String(episode).padStart(2, "0")}`]
     : [];
-  const streamDate = item.timestamp || item.date || item.created_at || null;
 
-  const sizeText = formatSize(item.total_size);
-  const episodeLabel = type === "series"
-    ? `S${String(season).padStart(2, "0")} · E${String(episode).padStart(2, "0")}`
-    : (year ? String(year) : "Movie");
-  const technical = [quality, encode, ...visualTags].filter(Boolean).join(" · ");
-  const audioText = languages.length ? languages.join(", ") : "Unknown";
-  const subtitleText = subtitles.length ? subtitles.join(", ") : "Not detected";
-  const groupText = releaseGroup || "Unknown";
-  // Put the metadata in the standard Stremio title field as well as custom
-  // fields: Nuvio clients that do not render custom properties still show it.
-  const displayTitle = [
-    `${episodeLabel}${streamDate ? ` · ${new Date(streamDate).toLocaleDateString("id-ID")}` : ""}`,
-    technical || "Quality unknown",
-    `Size: ${sizeText} · Seeders: ${seeders}`,
-    `Indexer: ${indexer} · Group: ${groupText}`,
-    `Audio: ${audioText} · Sub: ${subtitleText}`
-  ].join("\n");
+  // The formatter only uses date as an existence flag to choose title truncation.
+  // Normalize timestamps so millisecond and second timestamps are both valid.
+  const rawDate = item.timestamp || item.date || item.created_at || null;
+  let streamDate = null;
+  if (rawDate) {
+    const numericDate = Number(rawDate);
+    const dateValue = Number.isFinite(numericDate)
+      ? new Date(numericDate < 1e12 ? numericDate * 1000 : numericDate)
+      : new Date(rawDate);
+    if (!Number.isNaN(dateValue.getTime())) streamDate = dateValue.toISOString();
+  }
+
+  const cleanTitle = String(displayTitle || raw).trim();
 
   return {
-    // Standard Stremio fields. Keep the original release filename for playback.
-    name: `${resolution} · ${quality}`,
-    title: displayTitle,
+    // Standard Stremio playback fields
+    name: resolution,
+    title: cleanTitle,
     infoHash: item.info_hash,
     behaviorHints: { filename: raw },
     sources: item.info_hash ? ["tracker:http://tracker.wf", `dht:${item.info_hash}`] : [],
 
-    // Structured metadata for clients that support extended stream fields.
+    // AIOStreams formatter fields (same names and data types as its template)
     resolution,
     library: false,
     preloading: false,
@@ -474,9 +460,10 @@ async function formatStreamCard(item, type, season, episode, year) {
     releaseGroup,
     languages,
     subtitles,
-    size: Number(item.total_size) || null,
-    sizeText,
-    filename: raw
+
+    // Retained for compatibility with other clients/debugging
+    size: Number(item.total_size) > 0 ? Number(item.total_size) : null,
+    sizeText: formatSize(item.total_size)
   };
 }
 
@@ -618,53 +605,6 @@ function buildSearchQueries(titles, season, episode, type, year) {
   return [...queries].slice(0, MAX_SEARCH_QUERIES);
 }
 
-function matchesAnyReleaseGroup(raw, groups) {
-  const text = String(raw || "").toLowerCase();
-  return groups.some(group => text.includes(String(group).toLowerCase()));
-}
-
-function passesRinFilters(item) {
-  const raw = String(item.title || "");
-  const resolution = extractResolution(raw);
-  const quality = extractQuality(raw);
-  const encode = extractEncode(raw) || "Unknown";
-  const visualTags = extractVisualTags(raw);
-
-  if (FILTER.excludedResolutions.has(resolution)) return false;
-  if (!FILTER.allowedQualities.has(quality)) return false;
-  if (FILTER.excludedVisualTags.some(tag => visualTags.includes(tag))) return false;
-  if (matchesAnyReleaseGroup(raw, FILTER.excludedReleaseGroups)) return false;
-  // Rin accepts AVC, HEVC, or unknown encode; other explicit codecs are excluded.
-  if (!FILTER.preferredEncodes.includes(encode)) return false;
-  return true;
-}
-
-function preferenceIndex(list, value) {
-  const index = list.indexOf(value);
-  return index < 0 ? list.length : index;
-}
-
-function scoreRinPreference(item) {
-  const raw = String(item.title || "");
-  const resolution = extractResolution(raw);
-  const quality = extractQuality(raw);
-  const encode = extractEncode(raw) || "Unknown";
-  const group = extractReleaseGroup(raw);
-  const subs = detectSubtitleLanguages(item);
-  const seeders = Math.max(0, Number(item.seeders) || 0);
-
-  // Weighted ordering: resolution/quality first, then preferred group/codec,
-  // Indonesian subtitle signal, and finally seeders as a tie-breaker.
-  let score = 0;
-  score += (FILTER.preferredResolutions.length - preferenceIndex(FILTER.preferredResolutions, resolution)) * 10000;
-  score += (FILTER.preferredQualities.length - preferenceIndex(FILTER.preferredQualities, quality)) * 1000;
-  score += (FILTER.preferredReleaseGroups.length - preferenceIndex(FILTER.preferredReleaseGroups, group)) * 100;
-  score += (FILTER.preferredEncodes.length - preferenceIndex(FILTER.preferredEncodes, encode)) * 10;
-  if (subs.includes("Indonesian")) score += 5;
-  score += Math.min(seeders, 1000) / 1000;
-  return score;
-}
-
 async function searchAllSources(titles, season, episode, type, year, env = {}) {
   const queries = buildSearchQueries(titles, season, episode, type, year);
   if (!queries.length) return [];
@@ -685,14 +625,13 @@ async function searchAllSources(titles, season, episode, type, year, env = {}) {
     if (!/^[a-f0-9]{40}$/.test(hash) || unique.has(hash)) continue;
     if (!item.title || !titleLooksRelevant(item.title, titles)) continue;
     if (type === "series" && !isStrictSeasonAndEpisode(item.title, season, episode)) continue;
-    if (!passesRinFilters(item)) continue;
     unique.set(hash, { ...item, info_hash: hash });
   }
 
   const filtered = [...unique.values()];
-  filtered.sort((a, b) => scoreRinPreference(b) - scoreRinPreference(a));
+  filtered.sort((a, b) => (Number(b.seeders) || 0) - (Number(a.seeders) || 0));
   const selected = filtered.slice(0, MAX_STREAMS);
-  return Promise.all(selected.map(item => formatStreamCard(item, type, season, episode, year)));
+  return Promise.all(selected.map(item => formatStreamCard(item, type, season, episode, year, titles[0] || "Anime")));
 }
 
 function decodeXml(str) {
