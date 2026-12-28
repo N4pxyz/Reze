@@ -1,4 +1,4 @@
-const VERSION = "4.6.2";
+const VERSION = "4.6.3";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -370,7 +370,8 @@ function extractReleaseGroup(raw) {
   // Prefer explicit leading tags such as [ToonsHub], then trailing -Group tags.
   const leading = String(raw || "").match(/^\s*\[([^\]]{2,40})\]/);
   if (leading) return leading[1].trim();
-  const trailing = String(raw || "").match(/-([A-Za-z0-9][A-Za-z0-9._-]{1,30})(?:\s*\[[^\]]+\])?$/);
+  const withoutExt = String(raw || "").replace(/\.(mkv|mp4|avi|webm)$/i, "");
+  const trailing = withoutExt.match(/-([A-Za-z0-9][A-Za-z0-9._-]{1,30})(?:\s*\[[^\]]+\])?$/);
   return trailing ? trailing[1] : "";
 }
 
@@ -381,6 +382,31 @@ function extractVisualTags(raw) {
   if (/\b(dolby[ ._-]?vision|dv)\b/i.test(raw)) tags.push("Dolby Vision");
   if (/\b(remux)\b/i.test(raw)) tags.push("Remux");
   return [...new Set(tags)];
+}
+
+function extractAudioTags(raw) {
+  const tags = [];
+  const patterns = [
+    [/\b(truehd|true-hd)\b/i, "TrueHD"],
+    [/\b(dts[ ._-]?hd[ ._-]?ma)\b/i, "DTS-HD MA"],
+    [/\b(dts[ ._-]?hd)\b/i, "DTS-HD"],
+    [/\b(dts[ ._-]?x)\b/i, "DTS:X"],
+    [/\b(atmos)\b/i, "Atmos"],
+    [/\b(flac)\b/i, "FLAC"],
+    [/\b(ddp|eac3)\b/i, "DD+"],
+    [/\b(ac3|dd)\b/i, "DD"],
+    [/\b(aac)\b/i, "AAC"],
+    [/\b(opus)\b/i, "OPUS"]
+  ];
+  for (const [re, label] of patterns) if (re.test(raw)) tags.push(label);
+  return [...new Set(tags)];
+}
+
+function extractAudioChannels(raw) {
+  const match = String(raw || "").match(/\b(7\.1|5\.1|2\.0|2\.1| mono | stereo )\b/i);
+  if (!match) return [];
+  const value = match[1].trim().toLowerCase();
+  return [value === "mono" ? "1.0" : value === "stereo" ? "2.0" : value];
 }
 
 function detectAudioLanguages(raw, indoDub) {
@@ -441,6 +467,8 @@ async function formatStreamCard(item, type, season, episode, year, displayTitle 
     // Standard Stremio playback fields
     name: resolution,
     title: cleanTitle,
+    filename: raw,
+    type: "p2p",
     infoHash: item.info_hash,
     behaviorHints: { filename: raw },
     sources: item.info_hash ? ["tracker:http://tracker.wf", `dht:${item.info_hash}`] : [],
@@ -460,6 +488,8 @@ async function formatStreamCard(item, type, season, episode, year, displayTitle 
     releaseGroup,
     languages,
     subtitles,
+    audioTags: extractAudioTags(raw),
+    audioChannels: extractAudioChannels(raw),
 
     // Retained for compatibility with other clients/debugging
     size: Number(item.total_size) > 0 ? Number(item.total_size) : null,
@@ -536,7 +566,8 @@ function parseRssItems(xml, source) {
     const sizeRaw = extractXmlTag(block, "size") || extractXmlTag(block, "nyaa:size") || extractTorznabAttribute(block, "size");
     const pubDate = extractXmlTag(block, "pubDate");
     const size = Number(sizeRaw);
-    const seeders = Number.parseInt(seedersRaw || "0", 10) || 0;
+    const parsedSeeders = seedersRaw === "" ? null : Number.parseInt(seedersRaw, 10);
+    const seeders = Number.isFinite(parsedSeeders) && parsedSeeders >= 0 ? parsedSeeders : null;
     if (!title || !info_hash) continue;
     results.push({
       source,
