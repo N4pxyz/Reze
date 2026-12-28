@@ -1,4 +1,4 @@
-const VERSION = "4.6.0";
+const VERSION = "4.6.1";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -433,15 +433,33 @@ async function formatStreamCard(item, type, season, episode, year) {
     : [];
   const streamDate = item.timestamp || item.date || item.created_at || null;
 
+  const sizeText = formatSize(item.total_size);
+  const episodeLabel = type === "series"
+    ? `S${String(season).padStart(2, "0")} · E${String(episode).padStart(2, "0")}`
+    : (year ? String(year) : "Movie");
+  const technical = [quality, encode, ...visualTags].filter(Boolean).join(" · ");
+  const audioText = languages.length ? languages.join(", ") : "Unknown";
+  const subtitleText = subtitles.length ? subtitles.join(", ") : "Not detected";
+  const groupText = releaseGroup || "Unknown";
+  // Put the metadata in the standard Stremio title field as well as custom
+  // fields: Nuvio clients that do not render custom properties still show it.
+  const displayTitle = [
+    `${episodeLabel}${streamDate ? ` · ${new Date(streamDate).toLocaleDateString("id-ID")}` : ""}`,
+    technical || "Quality unknown",
+    `Size: ${sizeText} · Seeders: ${seeders}`,
+    `Indexer: ${indexer} · Group: ${groupText}`,
+    `Audio: ${audioText} · Sub: ${subtitleText}`
+  ].join("\n");
+
   return {
-    // Standard Stremio fields
-    name: resolution,
-    title: raw,
+    // Standard Stremio fields. Keep the original release filename for playback.
+    name: `${resolution} · ${quality}`,
+    title: displayTitle,
     infoHash: item.info_hash,
     behaviorHints: { filename: raw },
     sources: item.info_hash ? ["tracker:http://tracker.wf", `dht:${item.info_hash}`] : [],
 
-    // Extra fields consumed by the requested Nuvio stream formatter
+    // Structured metadata for clients that support extended stream fields.
     resolution,
     library: false,
     preloading: false,
@@ -457,7 +475,8 @@ async function formatStreamCard(item, type, season, episode, year) {
     languages,
     subtitles,
     size: Number(item.total_size) || null,
-    sizeText: formatSize(item.total_size)
+    sizeText,
+    filename: raw
   };
 }
 
