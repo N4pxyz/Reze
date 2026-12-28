@@ -1,4 +1,4 @@
-const VERSION = "4.6.3";
+const VERSION = "4.6.4";
 
 const manifest = {
   id: "org.nuvio.reze.animetosho",
@@ -461,12 +461,21 @@ async function formatStreamCard(item, type, season, episode, year, displayTitle 
     if (!Number.isNaN(dateValue.getTime())) streamDate = dateValue.toISOString();
   }
 
-  const cleanTitle = String(displayTitle || raw).trim();
+  // Torrentio-style card: addon + resolution in the name, original release
+  // filename and compact swarm/source details in the title.
+  const seedersText = seeders === null ? "Unknown" : String(seeders);
+  const sourceName = String(indexer || item.source || "Reze");
+  const titleLines = [
+    raw,
+    `👤 ${seedersText} 💾 ${formatSize(item.total_size)} ⚙️ ${sourceName}`
+  ];
+  const subtitleLine = detectSubtitles(item);
+  if (subtitleLine) titleLines.push(subtitleLine);
 
   return {
-    // Standard Stremio playback fields
-    name: resolution,
-    title: cleanTitle,
+    // Standard Stremio playback fields — Torrentio-like presentation
+    name: `${manifest.name}\n${resolution}`,
+    title: titleLines.join("\n"),
     filename: raw,
     type: "p2p",
     infoHash: item.info_hash,
